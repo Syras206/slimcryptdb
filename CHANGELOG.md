@@ -5,6 +5,26 @@ All notable changes to SlimCryptDB will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.4] - 2026-12-01
+
+### Fixed
+
+- Preserve OR and compound query results when indexes are present.
+- Stage transaction rows and indexes; validate complete batches before writes and
+  undo failed multi-table writes. Encrypted prepare/commit WAL records undo
+  interrupted batches and redo committed batches during recovery.
+- Preserve table schemas through writes and reopen, validate updates against the
+  merged record, reload index definitions, and rebuild index data on reopen.
+- Give automatic ID indexes table-specific names and reject duplicate index names.
+- Retain ordered WAL history during checkpoints so age cleanup cannot split batches.
+- Prevent commit observer exceptions from rejecting an already durable commit.
+
+### Compatibility
+
+- Existing encrypted table files and legacy create/write WAL records remain readable.
+  New transaction WAL records require this updated reader; do not downgrade a
+  database containing these records to an older reader.
+
 ## [2.2.3] - 2025-06-10
 
 ### Added
