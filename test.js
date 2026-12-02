@@ -22,6 +22,7 @@ describe('SlimCryptDB Tests', () => {
       walEnabled: true,
       syncWrites: true,
     });
+    await db.ready();
     tableName = 'test_table' + crypto.randomBytes(4).toString('hex');
   });
 

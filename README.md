@@ -699,3 +699,23 @@ SlimCryptDB is built with security and performance in mind, leveraging:
 ```bash
 npm install slimcryptdb
 ```
+
+### Transaction recovery and operational limits
+
+Transactions stage row and index changes, validate all affected tables, and record
+an encrypted prepare/commit batch. Recovery undoes interrupted batches and replays
+committed batches. Existing encrypted files and legacy WAL records remain readable;
+older versions cannot read the new transaction records, so do not downgrade a
+database written by this version.
+
+Crash regression coverage exercises abrupt process termination. Power-loss
+durability is not established: file and directory writes are not fsynced. Readers
+can observe intermediate table replacements during a multi-table commit; serialize
+reads with writes when an application needs a consistent cross-table view. The
+isolation-level argument does not provide snapshot isolation.
+
+Checkpointing flushes the WAL and retains its complete ordered history. It no
+longer removes individual logs by age, since that could split a transaction or
+lose a later table deletion. WAL disk usage therefore grows until a future safe
+snapshot/compaction implementation is available. Use one database instance per
+directory; concurrent independent writers are not coordinated.

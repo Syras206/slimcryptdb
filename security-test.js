@@ -186,7 +186,6 @@ class SlimCryptDBSecurityTester {
 
       // Test 2: Try to access with wrong key
       db2 = new SlimCryptDB(testSubDir, wrongKey);
-      await db2.ready();
       this.dbInstances.push(db2);
 
       // Check WAL recovery failures - these are EXPECTED with wrong key
@@ -217,6 +216,7 @@ class SlimCryptDBSecurityTester {
       }
 
       try {
+        await db2.ready();
         await db2.readData('secure_data', {});
         this.logResult(
           'Key-based Access Control',

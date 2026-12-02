@@ -41,6 +41,8 @@ class SlimCryptDB {
     this.schemas = new Map();
     this.walSequence = 0;
     this.walBuffer = [];
+    this.walFlushPromise = Promise.resolve();
+    this.recoveryTransactions = new Map();
     this.isCheckpointing = false;
     this.checkpointTimer = null; // Store timer reference for cleanup
     this.isClosed = false;
@@ -88,6 +90,8 @@ class SlimCryptDB {
       if (this.options.walEnabled) {
         await this._recoverFromWAL();
       }
+
+      await this._loadMetadata();
 
       // Mark as initialized only after everything is complete
       this.isInitialized = true;
@@ -522,7 +526,7 @@ class SlimCryptDB {
 
     this.walBuffer.push(walEntry);
 
-    if (this.options.syncWrites) {
+    if (this.options.syncWrites || operation.type.startsWith('transaction_')) {
       await this._flushWAL();
     }
 
@@ -536,27 +540,28 @@ class SlimCryptDB {
    * Flush WAL buffer to disk
    */
   async _flushWAL() {
-    if (this.walBuffer.length === 0 || this.isClosed) return;
-
-    const walFile = path.join(this.databaseDir, 'wal', `wal-${Date.now()}.log`);
-
-    // Encrypt each WAL entry individually to maintain entry boundaries
-    const encryptedEntries = this.walBuffer.map((entry) => {
-      const encryptedEntry = this._encryptWALData(entry);
-      return encryptedEntry;
-    });
-
-    const walData = encryptedEntries.join('\n') + '\n';
-
-    // Initialize the file directory if it doesn't exist
-    try {
-      await fs.mkdir(path.dirname(walFile), { recursive: true });
-    } catch (error) {
-      // Directory already exists
-    }
-
-    await fs.writeFile(walFile, walData, { flag: 'a' });
-    this.walBuffer = [];
+    // Reserve this caller's entries before yielding. Each producer receives the
+    // outcome of the file containing its own record, even with queued flushes.
+    const entries = this.walBuffer.splice(0);
+    const flush = async () => {
+      if (entries.length === 0 || this.isClosed) return;
+      const name = `wal-${Date.now()}-${String(entries[0].sequence).padStart(16, '0')}-${crypto.randomBytes(6).toString('hex')}.log`;
+      const target = path.join(this.databaseDir, 'wal', name);
+      const temporary = `${target}.tmp`;
+      const data =
+        entries.map((entry) => this._encryptWALData(entry)).join('\n') + '\n';
+      try {
+        await fs.writeFile(temporary, data);
+        await fs.rename(temporary, target);
+      } catch (error) {
+        // A failed append must never be flushed later as a successful commit.
+        await fs.unlink(temporary).catch(() => {});
+        throw error;
+      }
+    };
+    const pending = this.walFlushPromise.then(flush);
+    this.walFlushPromise = pending.catch(() => {});
+    return pending;
   }
 
   /**
@@ -598,6 +603,10 @@ class SlimCryptDB {
           try {
             // Decrypt WAL entry
             const walEntry = this._decryptWALData(entryLine);
+            this.walSequence = Math.max(
+              this.walSequence,
+              walEntry.sequence || 0
+            );
             await this._applyWALEntry(walEntry);
             recoveredEntries++;
           } catch (error) {
@@ -659,11 +668,29 @@ class SlimCryptDB {
 
     // Apply operation based on type
     switch (operation.type) {
+      case 'transaction_prepare':
+        this.recoveryTransactions.set(operation.id, operation.tables);
+        await this._restoreImages(operation.tables, 'before');
+        break;
+      case 'transaction_commit': {
+        const tables = this.recoveryTransactions.get(operation.id);
+        if (!tables) throw new Error('Transaction prepare record missing');
+        await this._restoreImages(tables, 'after');
+        this.recoveryTransactions.delete(operation.id);
+        break;
+      }
       case 'write':
         await this._writeDataDirect(operation.tableName, operation.data);
         break;
       case 'create_table':
-        await this._createTableDirect(operation.tableName, operation.schema);
+        await this._createTableDirect(
+          operation.tableName,
+          operation.tableData || {
+            name: operation.tableName,
+            schema: operation.schema,
+            rows: [],
+          }
+        );
         break;
       case 'delete_table':
         await this._deleteTableDirect(operation.tableName);
@@ -691,25 +718,9 @@ class SlimCryptDB {
     try {
       await this._flushWAL();
 
-      // Clean up old WAL files
-      const walDir = path.join(this.databaseDir, 'wal');
-      const walFiles = await fs.readdir(walDir);
-      const cutoffTime = Date.now() - 24 * 60 * 60 * 1000; // 24 hours
-
-      for (const walFile of walFiles) {
-        if (walFile === '.salt') continue;
-
-        const filePath = path.join(walDir, walFile);
-
-        try {
-          const stats = await fs.stat(filePath);
-          if (stats.mtime.getTime() < cutoffTime) {
-            await fs.unlink(filePath);
-          }
-        } catch (error) {
-          // File might have been deleted already
-        }
-      }
+      // Keep the ordered history until a complete snapshot/compaction protocol
+      // can retire it atomically. Per-file age cleanup can split prepare/commit
+      // records or replay a retained batch after a discarded table deletion.
     } finally {
       this.isCheckpointing = false;
     }
@@ -848,6 +859,7 @@ class SlimCryptDB {
    * Create table with optional schema (supports shorthand schema plus options)
    */
   async createTable(tableName, schema = null, options = {}) {
+    await this.ensureInitialized();
     if (this.tableExists(tableName)) {
       throw new Error(`Table ${tableName} already exists`);
     }
@@ -861,6 +873,7 @@ class SlimCryptDB {
       schema: normalizedSchema,
       rows: [],
       created: Date.now(),
+      generation: crypto.randomBytes(16).toString('hex'),
       version: 1,
     };
 
@@ -872,6 +885,7 @@ class SlimCryptDB {
       type: 'create_table',
       tableName,
       schema: normalizedSchema,
+      tableData,
     });
 
     await this._createTableDirect(tableName, tableData);
@@ -884,7 +898,7 @@ class SlimCryptDB {
       normalizedSchema.properties &&
       normalizedSchema.properties.id
     ) {
-      await this.createIndex(tableName, 'id_idx', ['id']);
+      await this.createIndex(tableName, `${tableName}_id_idx`, ['id']);
     }
 
     // Return table name for convenience (used by tests and callers)
@@ -925,7 +939,7 @@ class SlimCryptDB {
     // Remove related indexes
     for (const [indexName, index] of this.indexes) {
       if (index.tableName === tableName) {
-        this.indexes.delete(indexName);
+        await this.dropIndex(indexName);
       }
     }
 
@@ -947,6 +961,8 @@ class SlimCryptDB {
    * Enhanced indexing system
    */
   async createIndex(tableName, indexName, columns, options = {}) {
+    if (this.indexes.has(indexName))
+      throw new Error(`Index ${indexName} already exists`);
     const indexType = options.type || 'btree'; // btree or hash
     const isUnique = options.unique || false;
 
@@ -971,6 +987,7 @@ class SlimCryptDB {
     this.indexes.set(indexName, {
       tableName,
       columns,
+      tableGeneration: (await this._readTable(tableName)).generation || null,
       type: indexType,
       unique: isUnique,
       data: index,
@@ -1047,6 +1064,7 @@ class SlimCryptDB {
       startTime: Date.now(),
       locks: new Set(),
       snapshot: new Map(), // For REPEATABLE_READ isolation
+      rows: new Map(),
     });
 
     return transactionId;
@@ -1059,9 +1077,43 @@ class SlimCryptDB {
     }
 
     try {
-      // Apply all operations atomically
-      for (const operation of transaction.operations) {
-        await this._applyOperation(operation);
+      // Validate and encode every table before changing any persisted data.
+      const tables = [];
+      for (const [tableName, rows] of transaction.rows) {
+        const ids = new Set();
+        for (const row of rows) {
+          if (ids.has(row.id)) throw new Error(`Duplicate ID: ${row.id}`);
+          ids.add(row.id);
+          this._validateSchema(tableName, row);
+        }
+        this._buildTableIndexes(tableName, rows);
+        const filename = path.join(this.databaseDir, `${tableName}.db`);
+        tables.push({
+          tableName,
+          before: (await fs.readFile(filename)).toString('base64'),
+          after: (await this._encodeTable(tableName, rows)).toString('base64'),
+        });
+      }
+      if (tables.length) {
+        await this._writeWAL({
+          type: 'transaction_prepare',
+          id: transactionId,
+          tables,
+        });
+        await this._flushWAL();
+        try {
+          await this._restoreImages(tables, 'after');
+          await this._writeWAL({
+            type: 'transaction_commit',
+            id: transactionId,
+          });
+          await this._flushWAL();
+        } catch (error) {
+          await this._restoreImages(tables, 'before');
+          throw error;
+        }
+        for (const [tableName, rows] of transaction.rows)
+          this._buildTableIndexes(tableName, rows, true);
       }
 
       // Release locks
@@ -1070,7 +1122,12 @@ class SlimCryptDB {
       }
 
       this.transactions.delete(transactionId);
-      this.eventEmitter.emit('commitTransaction', transactionId);
+      // Observer exceptions cannot turn a durable commit into a rejected write.
+      try {
+        this.eventEmitter.emit('commitTransaction', transactionId);
+      } catch (error) {
+        console.warn(`Commit listener failed: ${error.message}`);
+      }
     } catch (error) {
       await this.rollbackTransaction(transactionId);
       throw error;
@@ -1093,6 +1150,30 @@ class SlimCryptDB {
   /**
    * Enhanced CRUD operations with validation and indexing
    */
+  async _transactionRows(tableName, transactionId) {
+    const transaction = this.transactions.get(transactionId);
+    if (!transaction) throw new Error(`Transaction ${transactionId} not found`);
+    await this._acquireLock(tableName, transactionId);
+    if (!transaction.rows.has(tableName))
+      transaction.rows.set(tableName, await this.readData(tableName));
+    return transaction.rows.get(tableName);
+  }
+
+  _buildTableIndexes(tableName, rows, install = false) {
+    for (const [name, index] of this.indexes) {
+      if (index.tableName !== tableName) continue;
+      const data = new Map();
+      for (const row of rows) {
+        const key = this._buildIndexKey(row, index.columns);
+        if (index.unique && data.has(key))
+          throw new Error(`Unique constraint violation for index ${name}`);
+        if (!data.has(key)) data.set(key, []);
+        data.get(key).push(row.id);
+      }
+      if (install) index.data = data;
+    }
+  }
+
   async addData(tableName, data, transactionId = null) {
     await this.ensureInitialized(); // Ensure initialization before any data operations
 
@@ -1118,7 +1199,9 @@ class SlimCryptDB {
     }
 
     const transaction = this.transactions.get(transactionId);
-    await this._acquireLock(tableName, transactionId);
+    const rows = await this._transactionRows(tableName, transactionId);
+    this._buildTableIndexes(tableName, [...rows, data]);
+    rows.push({ ...data });
 
     transaction.operations.push({
       type: 'add',
@@ -1127,7 +1210,6 @@ class SlimCryptDB {
     });
 
     // Update indexes
-    await this._updateIndexesForAdd(tableName, data);
 
     this.eventEmitter.emit('add', tableName, data);
     return data;
@@ -1157,16 +1239,8 @@ class SlimCryptDB {
       }
     }
 
-    // Schema validation for update data
-    if (this.schemas.has(tableName)) {
-      this._validateSchema(tableName, updateData);
-    }
-
     const transaction = this.transactions.get(transactionId);
-    await this._acquireLock(tableName, transactionId);
-
-    // Read existing data
-    const existingData = await this.readData(tableName, {});
+    const existingData = await this._transactionRows(tableName, transactionId);
     const recordsToUpdate = existingData.filter((item) => {
       return Object.entries(filter).every(([key, value]) => {
         if (value instanceof RegExp) {
@@ -1185,6 +1259,13 @@ class SlimCryptDB {
         updatedRecord.id = record.id;
       }
 
+      this._validateSchema(tableName, updatedRecord);
+      const candidate = existingData.map((item) =>
+        item === record ? updatedRecord : item
+      );
+      this._buildTableIndexes(tableName, candidate);
+      existingData[existingData.indexOf(record)] = updatedRecord;
+
       transaction.operations.push({
         type: 'update',
         tableName,
@@ -1194,7 +1275,6 @@ class SlimCryptDB {
       });
 
       // Update indexes
-      await this._updateIndexesForUpdate(tableName, record, updatedRecord);
     }
 
     this.eventEmitter.emit('update', tableName, recordsToUpdate, updateData);
@@ -1221,10 +1301,7 @@ class SlimCryptDB {
     }
 
     const transaction = this.transactions.get(transactionId);
-    await this._acquireLock(tableName, transactionId);
-
-    // Read existing data
-    const existingData = await this.readData(tableName, {});
+    const existingData = await this._transactionRows(tableName, transactionId);
     const recordsToDelete = existingData.filter((item) => {
       return Object.entries(filter).every(([key, value]) => {
         if (value instanceof RegExp) {
@@ -1244,7 +1321,7 @@ class SlimCryptDB {
       });
 
       // Update indexes
-      await this._updateIndexesForDelete(tableName, record);
+      existingData.splice(existingData.indexOf(record), 1);
     }
 
     this.eventEmitter.emit('delete', tableName, recordsToDelete);
@@ -1385,24 +1462,28 @@ class SlimCryptDB {
   }
 
   async _getDataWithIndex(tableName, filter) {
-    if (!filter || !filter.conditions) return null;
-
-    // eslint-disable-next-line no-unused-vars
-    for (const [indexName, index] of this.indexes) {
-      if (index.tableName === tableName) {
-        const condition = filter.conditions.find(
-          (c) => index.columns.includes(c.column) && c.operator === '=='
-        );
-
-        if (condition) {
-          const indexKey = condition.value;
-          const ids = index.data.get(indexKey) || [];
-
-          // Fetch full records
-          const allData = await this.readData(tableName, {});
-          return allData.filter((item) => ids.includes(item.id));
-        }
-      }
+    // A conjunctive lookup may narrow candidates only when every indexed
+    // column has an equality predicate. OR and partial compound keys scan.
+    if (!filter || filter.operator !== 'and' || !filter.conditions) return null;
+    for (const index of this.indexes.values()) {
+      if (index.tableName !== tableName) continue;
+      const values = {};
+      if (
+        !index.columns.every((column) => {
+          const condition = filter.conditions.find(
+            (c) => c.column === column && c.operator === '=='
+          );
+          if (!condition) return false;
+          values[column] = condition.value;
+          return true;
+        })
+      )
+        continue;
+      const ids =
+        index.data.get(this._buildIndexKey(values, index.columns)) || [];
+      return (await this.readData(tableName)).filter((item) =>
+        ids.includes(item.id)
+      );
     }
 
     return null;
@@ -1505,20 +1586,78 @@ class SlimCryptDB {
    * Write data directly to table file
    */
   async _writeDataDirect(tableName, rows) {
-    const filePath = path.join(this.databaseDir, `${tableName}.db`);
-    const tableData = {
-      name: tableName,
+    const data = await this._encodeTable(tableName, rows);
+    await this._atomicWrite(
+      path.join(this.databaseDir, `${tableName}.db`),
+      data
+    );
+  }
+
+  async _encodeTable(tableName, rows) {
+    const tableData = await this._readTable(tableName);
+    let data = this._encryptData({
+      ...tableData,
       rows,
       lastModified: Date.now(),
-    };
+    });
+    if (this.options.compression) data = await this._compressData(data);
+    return Buffer.isBuffer(data) ? data : Buffer.from(data);
+  }
 
-    // Encrypt first, then compress
-    let data = this._encryptData(tableData);
-    if (this.options.compression) {
-      data = await this._compressData(data);
+  async _readTable(tableName) {
+    let data = await fs.readFile(
+      path.join(this.databaseDir, `${tableName}.db`)
+    );
+    if (this.options.compression) data = await this._decompressData(data);
+    return this._decryptData(data);
+  }
+
+  async _atomicWrite(filename, data) {
+    const temporary = `${filename}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+    try {
+      await fs.writeFile(temporary, data);
+      await fs.rename(temporary, filename);
+    } finally {
+      await fs.unlink(temporary).catch(() => {});
     }
+  }
 
-    await fs.writeFile(filePath, data);
+  async _restoreImages(tables, field) {
+    for (const table of tables) {
+      await this._atomicWrite(
+        path.join(this.databaseDir, `${table.tableName}.db`),
+        Buffer.from(table[field], 'base64')
+      );
+    }
+  }
+
+  async _loadMetadata() {
+    for (const filename of await fs.readdir(this.databaseDir)) {
+      if (!filename.endsWith('.db')) continue;
+      const name = filename.slice(0, -3);
+      const table = await this._readTable(name);
+      if (table.schema) this.schemas.set(name, table.schema);
+    }
+    for (const filename of await fs.readdir(
+      path.join(this.databaseDir, 'indexes')
+    )) {
+      if (!filename.endsWith('.idx')) continue;
+      let data = await fs.readFile(
+        path.join(this.databaseDir, 'indexes', filename)
+      );
+      if (this.options.compression) data = await this._decompressData(data);
+      const index = this._decryptData(data);
+      if (!this.tableExists(index.tableName)) continue;
+      const table = await this._readTable(index.tableName);
+      if ((index.tableGeneration || null) !== (table.generation || null))
+        continue;
+      this.indexes.set(filename.slice(0, -4), { ...index, data: new Map() });
+    }
+    for (const tableName of new Set(
+      [...this.indexes.values()].map((index) => index.tableName)
+    )) {
+      this._buildTableIndexes(tableName, await this.readData(tableName), true);
+    }
   }
 
   /**
