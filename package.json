@@ -1,6 +1,6 @@
 {
   "name": "slimcryptdb",
-  "version": "2.2.3",
+  "version": "2.2.4",
   "description": "A minimalist, ultra-secure embedded database for Node.js applications",
   "main": "dist/SlimCryptDB.min.js",
   "scripts": {
