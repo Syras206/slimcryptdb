@@ -297,7 +297,7 @@ const db = new SlimCryptDB('./data', encryptionKey, {
   compression: true, // Enable gzip compression (default: true)
   walEnabled: true, // Enable Write-Ahead Logging (default: true)
   syncWrites: true, // Synchronous writes for durability (default: true)
-  maxWalSize: 50 * 1024 * 1024, // 50MB WAL limit (default: 100MB)
+  maxWalSize: 50 * 1024 * 1024, // 50MB checkpoint trigger (default: 100MB)
   checkpointInterval: 30000, // Checkpoint every 30 seconds (default: 30000)
   lockTimeout: 10000, // Lock timeout in milliseconds (default: 10000)
 });
@@ -708,14 +708,39 @@ committed batches. Existing encrypted files and legacy WAL records remain readab
 older versions cannot read the new transaction records, so do not downgrade a
 database written by this version.
 
-Crash regression coverage exercises abrupt process termination. Power-loss
-durability is not established: file and directory writes are not fsynced. Readers
-can observe intermediate table replacements during a multi-table commit; serialize
-reads with writes when an application needs a consistent cross-table view. The
-isolation-level argument does not provide snapshot isolation.
+WAL and snapshot writes use a temporary file, file fsync, atomic rename, and
+directory fsync. Checkpoints sync current table and index snapshots before
+publishing the versioned `wal/.checkpoint` manifest. With encryption enabled, the
+manifest is authenticated with AES-256-GCM; `encrypt: false` provides a checksum
+only. The manifest records the sequence cutoff and retired filenames so logs left
+by interrupted deletion cannot resurrect old data. Do not remove this file or
+use an older reader after checkpointing. Existing databases without a manifest
+are recovered and checkpointed before accepting new writes.
 
-Checkpointing flushes the WAL and retains its complete ordered history. It no
-longer removes individual logs by age, since that could split a transaction or
-lose a later table deletion. WAL disk usage therefore grows until a future safe
-snapshot/compaction implementation is available. Use one database instance per
-directory; concurrent independent writers are not coordinated.
+`await db.checkpoint()` serializes a checkpoint with commits and table/index
+changes. Automatic checkpoints count actual persisted WAL bytes and run after a
+complete mutation reaches `maxWalSize`. The threshold is a trigger, not a hard
+file-size limit: a full mutation can temporarily exceed it, and full-table images
+make an individual large transaction expensive. `Infinity` disables the size
+trigger or timer when supplied as `maxWalSize` or `checkpointInterval`, respectively.
+Retired logs are deleted without age-based cleanup. Recovery streams history in
+validation and replay passes; memory still includes individual WAL records and
+active transaction images.
+
+Close rejects new mutations, drains accepted writes, flushes and checkpoints, then
+wipes keys. Uncommitted explicit transactions are discarded. A storage error that
+could have persisted a write fences further mutations and checkpointing; close
+rejects without wiping keys. Discard that instance and reopen with the original
+key to recover. A rejected commit may already be durable if its final WAL write
+had an uncertain outcome; recovery decides from authenticated records. Corrupt,
+unknown, incomplete, or ambiguously ordered WAL history fails initialization
+closed rather than silently skipping entries. Interrupted prepares with a valid
+ordered history are undone.
+
+Regression tests exercise abrupt process termination and injected I/O failures;
+they do not establish hardware power-loss behavior. The filesystem must support
+file and directory fsync and atomic same-directory rename. Readers can observe
+intermediate table replacements during a multi-table commit; serialize reads with
+writes when an application needs a consistent cross-table view. The isolation-level
+argument does not provide snapshot isolation. Use one database instance per
+directory; independent writers are not coordinated.

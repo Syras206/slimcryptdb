@@ -5,6 +5,10 @@ const EventEmitter = require('events');
 const zlib = require('zlib');
 const util = require('util');
 const path = require('path');
+const readline = require('readline');
+
+const IMAGE_CHUNK_BYTES = 1024 * 1024;
+const LEGACY_IMAGE_CHARS = 8 * 1024 * 1024;
 
 // Promisify compression functions
 const gzip = util.promisify(zlib.gzip);
@@ -33,6 +37,11 @@ class SlimCryptDB {
       ...options,
     };
 
+    if (
+      !(this.options.maxWalSize > 0) ||
+      !(this.options.checkpointInterval > 0)
+    )
+      throw new Error('maxWalSize and checkpointInterval must be positive');
     this.eventEmitter = new EventEmitter();
     this.indexes = new Map();
     this.locks = new Map();
@@ -40,7 +49,14 @@ class SlimCryptDB {
     this.transactions = new Map();
     this.schemas = new Map();
     this.walSequence = 0;
+    this.walBytes = 0;
+    this.mutationQueue = Promise.resolve();
+    this.recoveryRequired = null;
+    this.isClosing = false;
+    this.closePromise = null;
+    this.activeMutations = new Set();
     this.walBuffer = [];
+    this._legacyTransactionImageLimit = LEGACY_IMAGE_CHARS;
     this.walFlushPromise = Promise.resolve();
     this.recoveryTransactions = new Map();
     this.isCheckpointing = false;
@@ -92,6 +108,9 @@ class SlimCryptDB {
       }
 
       await this._loadMetadata();
+      // Finish recovery durably before a new mutation can follow an incomplete prepare.
+      if (this.recoveredEntryCount > 0) await this._checkpointDirect();
+      if (this.options.walEnabled) await this._cleanupTableTemporaries();
 
       // Mark as initialized only after everything is complete
       this.isInitialized = true;
@@ -117,7 +136,7 @@ class SlimCryptDB {
         this.walSalt = crypto.randomBytes(32);
         // Save salt for future use (only if encryption is enabled)
         if (this.options.encrypt) {
-          await fs.writeFile(saltPath, this.walSalt);
+          await this._atomicWrite(saltPath, this.walSalt);
         }
       } else {
         throw error;
@@ -526,40 +545,28 @@ class SlimCryptDB {
 
     this.walBuffer.push(walEntry);
 
-    if (this.options.syncWrites || operation.type.startsWith('transaction_')) {
+    if (this.options.syncWrites || operation.type !== 'write') {
       await this._flushWAL();
-    }
-
-    // Trigger checkpoint if WAL size exceeds limit
-    if (this.walBuffer.length * 1000 > this.options.maxWalSize) {
-      setImmediate(() => this._checkpoint());
     }
   }
 
-  /**
-   * Flush WAL buffer to disk
-   */
   async _flushWAL() {
-    // Reserve this caller's entries before yielding. Each producer receives the
-    // outcome of the file containing its own record, even with queued flushes.
     const entries = this.walBuffer.splice(0);
     const flush = async () => {
-      if (entries.length === 0 || this.isClosed) return;
-      const name = `wal-${Date.now()}-${String(entries[0].sequence).padStart(16, '0')}-${crypto.randomBytes(6).toString('hex')}.log`;
-      const target = path.join(this.databaseDir, 'wal', name);
-      const temporary = `${target}.tmp`;
-      const data =
-        entries.map((entry) => this._encryptWALData(entry)).join('\n') + '\n';
-      try {
-        await fs.writeFile(temporary, data);
-        await fs.rename(temporary, target);
-      } catch (error) {
-        // A failed append must never be flushed later as a successful commit.
-        await fs.unlink(temporary).catch(() => {});
-        throw error;
+      if (entries.length === 0) return;
+      // Encrypt and persist one bounded record at a time, never join a transaction.
+      for (const entry of entries) {
+        const name = `wal-${Date.now()}-${String(entry.sequence).padStart(16, '0')}-${crypto.randomBytes(6).toString('hex')}.log`;
+        const target = path.join(this.databaseDir, 'wal', name);
+        const data = this._encryptWALData(entry) + '\n';
+        await this._atomicWrite(target, data);
+        this.walBytes += Buffer.byteLength(data);
       }
     };
-    const pending = this.walFlushPromise.then(flush);
+    const pending = this.walFlushPromise.then(flush).catch((error) => {
+      this.recoveryRequired = error;
+      throw error;
+    });
     this.walFlushPromise = pending.catch(() => {});
     return pending;
   }
@@ -576,82 +583,233 @@ class SlimCryptDB {
     }
 
     const walDir = path.join(this.databaseDir, 'wal');
-    const recoveryFailures = [];
-    let recoveredEntries = 0;
-
-    // Check if WAL directory exists
+    let manifest = { cutoff: 0, retired: [] };
     try {
-      await fs.access(walDir);
+      const encoded = await fs.readFile(
+        path.join(walDir, '.checkpoint'),
+        'utf8'
+      );
+      const record = this._decryptData(encoded);
+      const { checksum, ...body } = record;
+      if (
+        body.version !== 1 ||
+        body.walIdentity !==
+          (this.options.encrypt
+            ? this._calculateChecksum(this.walSalt.toString('hex'))
+            : null) ||
+        !Number.isSafeInteger(body.cutoff) ||
+        body.cutoff < 0 ||
+        !Array.isArray(body.retired) ||
+        body.retired.some(
+          (name) =>
+            typeof name !== 'string' || !/^wal-[A-Za-z0-9-]+\.log$/.test(name)
+        ) ||
+        checksum !== this._calculateChecksum(body)
+      ) {
+        throw new Error('Invalid checkpoint manifest');
+      }
+      manifest = body;
     } catch (error) {
-      // WAL directory doesn't exist, nothing to recover
-      return;
+      if (error.code !== 'ENOENT') throw error;
     }
-
-    const walFiles = await fs.readdir(walDir);
-    const logFiles = walFiles.filter((file) => file.endsWith('.log')).sort();
-
-    for (const walFile of logFiles) {
-      if (walFile === '.salt') continue;
-
-      const walPath = path.join(walDir, walFile);
-
-      try {
-        const walContent = await fs.readFile(walPath, 'utf8');
-        const walEntries = walContent.trim().split('\n').filter(Boolean);
-
-        for (const entryLine of walEntries) {
-          try {
-            // Decrypt WAL entry
-            const walEntry = this._decryptWALData(entryLine);
-            this.walSequence = Math.max(
-              this.walSequence,
-              walEntry.sequence || 0
-            );
-            await this._applyWALEntry(walEntry);
-            recoveredEntries++;
-          } catch (error) {
-            // Log and track failed WAL entry
-            console.warn(
-              `[WAL RECOVERY] Failed to process entry in ${walFile}: ${error.message}`
-            );
-            recoveryFailures.push({
-              file: walFile,
-              entry:
-                entryLine.slice(0, 80) + (entryLine.length > 80 ? '...' : ''),
-              error: error.message,
-            });
-          }
-        }
-      } catch (error) {
-        console.warn(
-          `[WAL RECOVERY] Failed to process WAL file ${walFile}: ${error.message}`
-        );
-        recoveryFailures.push({
-          file: walFile,
-          entry: null,
-          error: error.message,
-        });
+    this.walSequence = manifest.cutoff;
+    const retired = new Set(manifest.retired);
+    const files = [];
+    for (const name of await fs.readdir(walDir)) {
+      if (!name.endsWith('.log') || retired.has(name)) continue;
+      const filename = path.join(walDir, name);
+      this.walBytes += (await fs.stat(filename)).size;
+      for await (const entry of this._readWALFile(filename)) {
+        files.push({ filename, firstSequence: entry.sequence });
+        break;
       }
     }
+    files.sort((a, b) => a.firstSequence - b.firstSequence);
+    // Validate the entire history before recovery changes any table files.
+    let previous = manifest.cutoff;
+    const prepared = new Map();
+    const chunked = new Map();
+    const committed = new Set();
+    let building = null;
+    const known = new Set([
+      'write',
+      'create_table',
+      'delete_table',
+      'create_index',
+      'drop_index',
+    ]);
+    for (const { filename } of files) {
+      for await (const entry of this._readWALFile(filename)) {
+        if (
+          !Number.isSafeInteger(entry.sequence) ||
+          entry.sequence <= manifest.cutoff ||
+          !entry.operation ||
+          this._calculateChecksum(entry.operation) !== entry.checksum
+        )
+          throw new Error(`Invalid WAL entry: ${filename}`);
+        if (entry.sequence !== previous + 1)
+          throw new Error('Ambiguous WAL sequence ordering');
+        previous = entry.sequence;
+        const operation = entry.operation;
+        if (
+          building &&
+          !['transaction_image', 'transaction_prepare'].includes(operation.type)
+        )
+          throw new Error('Interrupted transaction images');
+        if (operation.type === 'transaction_begin') {
+          if (chunked.has(operation.id) || prepared.has(operation.id))
+            throw new Error('Duplicate transaction begin');
+          building = this._beginImageValidation(operation);
+          chunked.set(operation.id, building);
+        } else if (operation.type === 'transaction_image') {
+          if (!building || building.id !== operation.id)
+            throw new Error('Transaction begin record missing');
+          this._validateImageChunk(building, operation);
+        } else if (operation.type === 'transaction_prepare') {
+          if (operation.version === 2) {
+            if (
+              !building ||
+              building.id !== operation.id ||
+              building.position !== building.images.length ||
+              operation.imageCount !== building.images.length ||
+              operation.chunkCount !== building.chunkCount ||
+              operation.digest !== building.digest.digest('hex')
+            )
+              throw new Error('Invalid transaction image seal');
+            operation.tables = building.tables.map(({ tableName }) => ({
+              tableName,
+            }));
+            building.sealed = true;
+            building = null;
+          } else if (building)
+            throw new Error('Invalid transaction image seal');
+          if (prepared.has(operation.id) || !Array.isArray(operation.tables))
+            throw new Error('Invalid transaction prepare');
+          for (const tables of prepared.values())
+            if (
+              operation.tables.some((table) =>
+                tables.some((other) => other.tableName === table.tableName)
+              )
+            )
+              throw new Error('Ambiguous overlapping WAL transactions');
+          prepared.set(
+            operation.id,
+            operation.tables.map(({ tableName }) => ({ tableName }))
+          );
+        } else if (operation.type === 'transaction_commit') {
+          if (!prepared.delete(operation.id))
+            throw new Error('Transaction prepare record missing');
+          committed.add(operation.id);
+        } else if (!known.has(operation.type)) {
+          throw new Error(`Unknown WAL operation: ${operation.type}`);
+        } else if (prepared.size) {
+          throw new Error('Ambiguous WAL mutation during prepared transaction');
+        }
+      }
+    }
+    let recoveredEntries = 0;
+    const stages = new Map();
+    try {
+      for (const { filename } of files) {
+        for await (const entry of this._readWALFile(filename)) {
+          const operation = entry.operation;
+          const state = chunked.get(operation.id);
+          if (operation.type === 'transaction_begin') {
+            if (state.sealed) stages.set(operation.id, new Map());
+          } else if (operation.type === 'transaction_image') {
+            if (
+              state.sealed &&
+              operation.side ===
+                (committed.has(operation.id) ? 'after' : 'before')
+            ) {
+              const images = stages.get(operation.id);
+              let image = images.get(operation.tableName);
+              if (!image) {
+                const target = path.join(
+                  this.databaseDir,
+                  `${operation.tableName}.db`
+                );
+                const temporary = `${target}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+                image = {
+                  target,
+                  temporary,
+                  handle: await fs.open(temporary, 'wx', 0o600),
+                  descriptor: state.tables.find(
+                    (table) => table.tableName === operation.tableName
+                  )[operation.side],
+                  hash: crypto.createHash('sha256'),
+                  length: 0,
+                };
+                images.set(operation.tableName, image);
+              }
+              const data = Buffer.from(operation.data, 'base64');
+              image.hash.update(data);
+              image.length += data.length;
+              await image.handle.writeFile(data);
+              if (image.length === image.descriptor.length) {
+                await image.handle.sync();
+                await image.handle.close();
+                image.handle = null;
+              }
+            }
+          } else if (
+            operation.type === 'transaction_prepare' &&
+            operation.version === 2
+          ) {
+            if (!committed.has(operation.id))
+              await this._installStagedImages(stages.get(operation.id));
+          } else if (operation.type === 'transaction_commit' && state) {
+            await this._installStagedImages(stages.get(operation.id));
+          } else {
+            await this._applyWALEntry(entry);
+          }
+          recoveredEntries++;
+        }
+      }
+    } finally {
+      for (const images of stages.values())
+        for (const image of images.values()) {
+          if (image.handle) await image.handle.close().catch(() => {});
+          await fs.unlink(image.temporary).catch(() => {});
+        }
+    }
+    this.walSequence = previous;
+    this.lastWALRecoveryFailures = [];
+    this.recoveredEntryCount = recoveredEntries;
+    this.recoveryTransactions.clear();
+  }
 
-    // Summary report for audit and testing
-    if (recoveryFailures.length > 0) {
-      console.warn(
-        `[WAL RECOVERY] Completed with ${recoveryFailures.length} failures and ${recoveredEntries} successful entries.`
-      );
-      this.lastWALRecoveryFailures = recoveryFailures;
-    } else {
-      this.lastWALRecoveryFailures = [];
+  async *_readWALFile(filename) {
+    const handle = await fs.open(filename, 'r');
+    try {
+      const { size } = await handle.stat();
+      const last = Buffer.alloc(1);
+      if (!size) throw new Error(`Empty WAL file: ${filename}`);
+      await handle.read(last, 0, 1, size - 1);
+      if (last[0] !== 10) throw new Error(`Truncated WAL file: ${filename}`);
+    } finally {
+      await handle.close();
+    }
+    const stream = fsSync.createReadStream(filename);
+    const lines = readline.createInterface({
+      input: stream,
+      crlfDelay: Infinity,
+    });
+    try {
+      for await (const line of lines) {
+        if (!line) throw new Error(`Empty WAL record: ${filename}`);
+        yield this._decryptWALData(line);
+      }
+    } finally {
+      lines.close();
+      stream.destroy();
     }
   }
 
   getWALRecoverySummary() {
     return {
       failures: this.lastWALRecoveryFailures || [],
-      successCount:
-        typeof this.lastWALRecoveryFailures === 'undefined'
-          ? null
-          : this.lastWALRecoveryFailures.length || 0,
+      successCount: this.recoveredEntryCount || 0,
     };
   }
 
@@ -695,6 +853,17 @@ class SlimCryptDB {
       case 'delete_table':
         await this._deleteTableDirect(operation.tableName);
         break;
+      case 'create_index':
+        await this._atomicWrite(
+          path.join(this.databaseDir, 'indexes', `${operation.indexName}.idx`),
+          Buffer.from(operation.image, 'base64')
+        );
+        break;
+      case 'drop_index':
+        await this._deleteIndexDirect(operation.indexName);
+        break;
+      default:
+        throw new Error(`Unknown WAL operation: ${operation.type}`);
     }
   }
 
@@ -711,31 +880,99 @@ class SlimCryptDB {
   /**
    * Checkpoint: Apply WAL entries and clean up
    */
-  async _checkpoint() {
-    if (this.isCheckpointing || this.isClosed) return;
-    this.isCheckpointing = true;
+  _assertWritable() {
+    if (this.isClosed) throw new Error('Database is closed');
+    if (this.recoveryRequired)
+      throw new Error(
+        `Database requires recovery: ${this.recoveryRequired.message}`
+      );
+  }
 
+  _enqueueMutation(operation, closing = false) {
+    if ((this.isClosing && !closing) || this.isClosed)
+      return Promise.reject(new Error('Database is closing or closed'));
+    const pending = this.mutationQueue.then(async () => {
+      await this.ensureInitialized();
+      this._assertWritable();
+      const result = await operation();
+      if (this.options.walEnabled && this.walBytes >= this.options.maxWalSize)
+        await this._checkpointDirect();
+      return result;
+    });
+    this.mutationQueue = pending.catch(() => {});
+    return pending;
+  }
+
+  checkpoint() {
+    return this._enqueueMutation(() => this._checkpointDirect());
+  }
+
+  _checkpoint() {
+    return this.checkpoint();
+  }
+
+  async _checkpointDirect() {
     try {
-      await this._flushWAL();
-
-      // Keep the ordered history until a complete snapshot/compaction protocol
-      // can retire it atomically. Per-file age cleanup can split prepare/commit
-      // records or replay a retained batch after a discarded table deletion.
-    } finally {
-      this.isCheckpointing = false;
+      return await this._checkpointUnsafe();
+    } catch (error) {
+      this.recoveryRequired = error;
+      throw error;
     }
   }
 
-  /**
-   * Start automatic checkpoint scheduler
-   */
-  _startCheckpointScheduler() {
-    if (this.isClosed) return;
-
-    this.checkpointTimer = setInterval(() => {
-      if (!this.isClosed) {
-        this._checkpoint().catch(console.error);
+  async _checkpointUnsafe() {
+    if (!this.options.walEnabled) return;
+    this._assertWritable();
+    await this._flushWAL();
+    const walDir = path.join(this.databaseDir, 'wal');
+    const retired = (await fs.readdir(walDir))
+      .filter((name) => name.endsWith('.log'))
+      .sort();
+    // Sync current snapshots and their directory entries before publishing the cutoff.
+    for (const directory of [
+      this.databaseDir,
+      path.join(this.databaseDir, 'indexes'),
+    ]) {
+      for (const name of await fs.readdir(directory)) {
+        if (!name.endsWith(directory === this.databaseDir ? '.db' : '.idx'))
+          continue;
+        const handle = await fs.open(path.join(directory, name), 'r');
+        try {
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
       }
+      await this._syncDirectory(directory);
+    }
+    const body = {
+      version: 1,
+      cutoff: this.walSequence,
+      retired,
+      walIdentity: this.options.encrypt
+        ? this._calculateChecksum(this.walSalt.toString('hex'))
+        : null,
+    };
+    await this._atomicWrite(
+      path.join(walDir, '.checkpoint'),
+      this._encryptData({ ...body, checksum: this._calculateChecksum(body) })
+    );
+    // A failed cleanup is safe: the authenticated manifest excludes these files on reopen.
+    for (const name of retired) await fs.unlink(path.join(walDir, name));
+    await this._syncDirectory(walDir);
+    this.walBytes = 0;
+  }
+
+  _startCheckpointScheduler() {
+    if (
+      this.isClosed ||
+      !this.options.walEnabled ||
+      !Number.isFinite(this.options.checkpointInterval)
+    )
+      return;
+    this.checkpointTimer = setInterval(() => {
+      if (!this.isClosing && !this.recoveryRequired)
+        this.checkpoint().catch(console.error);
     }, this.options.checkpointInterval);
   }
 
@@ -858,7 +1095,13 @@ class SlimCryptDB {
   /**
    * Create table with optional schema (supports shorthand schema plus options)
    */
-  async createTable(tableName, schema = null, options = {}) {
+  createTable(tableName, schema = null, options = {}) {
+    return this._enqueueMutation(() =>
+      this._createTable(tableName, schema, options)
+    );
+  }
+
+  async _createTable(tableName, schema = null, options = {}) {
     await this.ensureInitialized();
     if (this.tableExists(tableName)) {
       throw new Error(`Table ${tableName} already exists`);
@@ -888,7 +1131,12 @@ class SlimCryptDB {
       tableData,
     });
 
-    await this._createTableDirect(tableName, tableData);
+    try {
+      await this._createTableDirect(tableName, tableData);
+    } catch (error) {
+      this.recoveryRequired = error;
+      throw error;
+    }
 
     this.eventEmitter.emit('createTable', tableName, tableData);
 
@@ -898,7 +1146,7 @@ class SlimCryptDB {
       normalizedSchema.properties &&
       normalizedSchema.properties.id
     ) {
-      await this.createIndex(tableName, `${tableName}_id_idx`, ['id']);
+      await this._createIndex(tableName, `${tableName}_id_idx`, ['id']);
     }
 
     // Return table name for convenience (used by tests and callers)
@@ -915,41 +1163,59 @@ class SlimCryptDB {
       data = await this._compressData(data);
     }
 
-    await fs.writeFile(filePath, data);
+    await this._atomicWrite(filePath, data);
   }
 
   /**
    * Delete a table and all its data
    */
-  async deleteTable(tableName) {
+  deleteTable(tableName) {
+    return this._enqueueMutation(() => this._deleteTable(tableName));
+  }
+
+  async _deleteTable(tableName) {
+    if (this.locks.has(tableName))
+      throw new Error(`Table ${tableName} has an active transaction`);
     if (!this.tableExists(tableName)) {
       throw new Error(`Table ${tableName} does not exist`);
     }
 
-    await this._writeWAL({
-      type: 'delete_table',
-      tableName,
-    });
+    const owner = Symbol('delete table');
+    this.locks.set(tableName, owner);
+    try {
+      await this._writeWAL({
+        type: 'delete_table',
+        tableName,
+      });
 
-    await this._deleteTableDirect(tableName);
-
-    // Remove from schemas
-    this.schemas.delete(tableName);
-
-    // Remove related indexes
-    for (const [indexName, index] of this.indexes) {
-      if (index.tableName === tableName) {
-        await this.dropIndex(indexName);
+      try {
+        await this._deleteTableDirect(tableName);
+      } catch (error) {
+        this.recoveryRequired = error;
+        throw error;
       }
-    }
 
-    this.eventEmitter.emit('deleteTable', tableName);
+      // Remove from schemas
+      this.schemas.delete(tableName);
+
+      // Remove related indexes
+      for (const [indexName, index] of this.indexes) {
+        if (index.tableName === tableName) {
+          await this._dropIndex(indexName);
+        }
+      }
+
+      this.eventEmitter.emit('deleteTable', tableName);
+    } finally {
+      this._releaseLock(tableName, owner);
+    }
   }
 
   async _deleteTableDirect(tableName) {
     const filePath = path.join(this.databaseDir, `${tableName}.db`);
     try {
       await fs.unlink(filePath);
+      await this._syncDirectory(this.databaseDir);
     } catch (error) {
       if (error.code !== 'ENOENT') {
         throw error;
@@ -960,7 +1226,13 @@ class SlimCryptDB {
   /**
    * Enhanced indexing system
    */
-  async createIndex(tableName, indexName, columns, options = {}) {
+  createIndex(tableName, indexName, columns, options = {}) {
+    return this._enqueueMutation(() =>
+      this._createIndex(tableName, indexName, columns, options)
+    );
+  }
+
+  async _createIndex(tableName, indexName, columns, options = {}) {
     if (this.indexes.has(indexName))
       throw new Error(`Index ${indexName} already exists`);
     const indexType = options.type || 'btree'; // btree or hash
@@ -993,7 +1265,13 @@ class SlimCryptDB {
       data: index,
     });
 
-    // Persist index to disk
+    // Persist the definition before installing its snapshot.
+    const image = await this._encodeIndex(indexName);
+    await this._writeWAL({
+      type: 'create_index',
+      indexName,
+      image: image.toString('base64'),
+    });
     await this._saveIndex(indexName);
 
     this.eventEmitter.emit('createIndex', tableName, indexName);
@@ -1002,13 +1280,26 @@ class SlimCryptDB {
   /**
    * Drop an index
    */
-  async dropIndex(indexName) {
+  dropIndex(indexName) {
+    return this._enqueueMutation(() => this._dropIndex(indexName));
+  }
+
+  async _dropIndex(indexName) {
     if (!this.indexes.has(indexName)) {
       throw new Error(`Index ${indexName} does not exist`);
     }
 
+    await this._writeWAL({ type: 'drop_index', indexName });
     this.indexes.delete(indexName);
+    try {
+      await this._deleteIndexDirect(indexName);
+    } catch (error) {
+      this.recoveryRequired = error;
+      throw error;
+    }
+  }
 
+  async _deleteIndexDirect(indexName) {
     // Remove index file
     const indexPath = path.join(
       this.databaseDir,
@@ -1017,6 +1308,7 @@ class SlimCryptDB {
     );
     try {
       await fs.unlink(indexPath);
+      await this._syncDirectory(path.dirname(indexPath));
     } catch (error) {
       if (error.code !== 'ENOENT') {
         throw error;
@@ -1029,14 +1321,18 @@ class SlimCryptDB {
   }
 
   async _saveIndex(indexName) {
+    const data = await this._encodeIndex(indexName);
+    if (data)
+      await this._atomicWrite(
+        path.join(this.databaseDir, 'indexes', `${indexName}.idx`),
+        data
+      );
+  }
+
+  async _encodeIndex(indexName) {
     const index = this.indexes.get(indexName);
     if (!index) return;
 
-    const indexPath = path.join(
-      this.databaseDir,
-      'indexes',
-      `${indexName}.idx`
-    );
     const indexData = {
       ...index,
       data: Array.from(index.data.entries()),
@@ -1048,13 +1344,23 @@ class SlimCryptDB {
       data = await this._compressData(data);
     }
 
-    await fs.writeFile(indexPath, data);
+    return Buffer.isBuffer(data) ? data : Buffer.from(data);
   }
 
   /**
    * Enhanced transaction support with isolation
    */
-  async startTransaction(isolationLevel = 'READ_COMMITTED') {
+  startTransaction(isolationLevel = 'READ_COMMITTED') {
+    if (this.isClosing) return Promise.reject(new Error('Database is closing'));
+    return this._startTransaction(isolationLevel);
+  }
+
+  async _startTransaction(
+    isolationLevel = 'READ_COMMITTED',
+    automatic = false
+  ) {
+    await this.ensureInitialized();
+    this._assertWritable();
     const transactionId = crypto.randomBytes(16).toString('hex');
 
     this.transactions.set(transactionId, {
@@ -1065,12 +1371,50 @@ class SlimCryptDB {
       locks: new Set(),
       snapshot: new Map(), // For REPEATABLE_READ isolation
       rows: new Map(),
+      generations: new Map(),
+      staging: Promise.resolve(),
+      committing: false,
+      automatic,
     });
 
     return transactionId;
   }
 
-  async commitTransaction(transactionId) {
+  _trackMutation(operation) {
+    if (this.isClosing || this.isClosed)
+      return Promise.reject(new Error('Database is closing or closed'));
+    const pending = operation();
+    this.activeMutations.add(pending);
+    pending.then(
+      () => this.activeMutations.delete(pending),
+      () => this.activeMutations.delete(pending)
+    );
+    return pending;
+  }
+
+  commitTransaction(transactionId) {
+    return this._trackMutation(() => this._commitStaged(transactionId));
+  }
+
+  async _commitStaged(transactionId) {
+    const transaction = this.transactions.get(transactionId);
+    if (!transaction || transaction.committing)
+      return Promise.reject(
+        new Error(`Transaction ${transactionId} not found or committing`)
+      );
+    transaction.committing = true;
+    await transaction.staging;
+    if (transaction.stageFailure) {
+      await this._rollbackTransaction(transactionId);
+      throw transaction.stageFailure;
+    }
+    return this._enqueueMutation(
+      () => this._commitTransaction(transactionId),
+      true
+    );
+  }
+
+  async _commitTransaction(transactionId) {
     const transaction = this.transactions.get(transactionId);
     if (!transaction) {
       throw new Error(`Transaction ${transactionId} not found`);
@@ -1080,6 +1424,11 @@ class SlimCryptDB {
       // Validate and encode every table before changing any persisted data.
       const tables = [];
       for (const [tableName, rows] of transaction.rows) {
+        if (
+          (await this._readTable(tableName)).generation !==
+          transaction.generations.get(tableName)
+        )
+          throw new Error(`Table ${tableName} generation changed`);
         const ids = new Set();
         for (const row of rows) {
           if (ids.has(row.id)) throw new Error(`Duplicate ID: ${row.id}`);
@@ -1090,26 +1439,45 @@ class SlimCryptDB {
         const filename = path.join(this.databaseDir, `${tableName}.db`);
         tables.push({
           tableName,
-          before: (await fs.readFile(filename)).toString('base64'),
-          after: (await this._encodeTable(tableName, rows)).toString('base64'),
+          before: await fs.readFile(filename),
+          after: await this._encodeTable(tableName, rows),
         });
       }
       if (tables.length) {
-        await this._writeWAL({
-          type: 'transaction_prepare',
-          id: transactionId,
-          tables,
-        });
+        const imageChars = tables.reduce(
+          (total, table) =>
+            total +
+            4 * Math.ceil(table.before.length / 3) +
+            4 * Math.ceil(table.after.length / 3),
+          0
+        );
+        if (imageChars > this._legacyTransactionImageLimit) {
+          await this._writeTransactionImages(transactionId, tables);
+        } else {
+          await this._writeWAL({
+            type: 'transaction_prepare',
+            id: transactionId,
+            tables: tables.map((table) => ({
+              tableName: table.tableName,
+              before: table.before.toString('base64'),
+              after: table.after.toString('base64'),
+            })),
+          });
+        }
         await this._flushWAL();
+        let commitAttempted = false;
         try {
           await this._restoreImages(tables, 'after');
+          commitAttempted = true;
           await this._writeWAL({
             type: 'transaction_commit',
             id: transactionId,
           });
           await this._flushWAL();
         } catch (error) {
-          await this._restoreImages(tables, 'before');
+          // A failed commit append may already be durable. Never undo it here.
+          this.recoveryRequired = error;
+          if (!commitAttempted) await this._restoreImages(tables, 'before');
           throw error;
         }
         for (const [tableName, rows] of transaction.rows)
@@ -1129,12 +1497,19 @@ class SlimCryptDB {
         console.warn(`Commit listener failed: ${error.message}`);
       }
     } catch (error) {
-      await this.rollbackTransaction(transactionId);
+      await this._rollbackTransaction(transactionId);
       throw error;
     }
   }
 
   async rollbackTransaction(transactionId) {
+    const transaction = this.transactions.get(transactionId);
+    if (transaction && transaction.committing)
+      throw new Error('Transaction is committing');
+    return this._rollbackTransaction(transactionId);
+  }
+
+  async _rollbackTransaction(transactionId) {
     const transaction = this.transactions.get(transactionId);
     if (!transaction) return;
 
@@ -1154,8 +1529,15 @@ class SlimCryptDB {
     const transaction = this.transactions.get(transactionId);
     if (!transaction) throw new Error(`Transaction ${transactionId} not found`);
     await this._acquireLock(tableName, transactionId);
-    if (!transaction.rows.has(tableName))
-      transaction.rows.set(tableName, await this.readData(tableName));
+    if (this.transactions.get(transactionId) !== transaction) {
+      this._releaseLock(tableName, transactionId);
+      throw new Error('Transaction is no longer active');
+    }
+    if (!transaction.rows.has(tableName)) {
+      const table = await this._readTable(tableName);
+      transaction.generations.set(tableName, table.generation);
+      transaction.rows.set(tableName, table.rows || []);
+    }
     return transaction.rows.get(tableName);
   }
 
@@ -1174,18 +1556,43 @@ class SlimCryptDB {
     }
   }
 
-  async addData(tableName, data, transactionId = null) {
+  addData(tableName, data, transactionId = null) {
+    if (!transactionId)
+      return this._trackMutation(() =>
+        this._addData(tableName, data, transactionId)
+      );
+    const transaction = this.transactions.get(transactionId);
+    if (
+      !transaction ||
+      transaction.committing ||
+      this.isClosing ||
+      this.recoveryRequired ||
+      this.isClosed
+    )
+      return Promise.reject(
+        new Error('Transaction is unavailable for staging')
+      );
+    const pending = transaction.staging.then(() =>
+      this._addData(tableName, data, transactionId)
+    );
+    transaction.staging = pending.catch((error) => {
+      transaction.stageFailure = error;
+    });
+    return pending;
+  }
+
+  async _addData(tableName, data, transactionId = null) {
     await this.ensureInitialized(); // Ensure initialization before any data operations
 
     if (!transactionId) {
-      transactionId = await this.startTransaction();
+      transactionId = await this._startTransaction('READ_COMMITTED', true);
 
       try {
-        const result = await this.addData(tableName, data, transactionId);
-        await this.commitTransaction(transactionId);
+        const result = await this._addData(tableName, data, transactionId);
+        await this._commitStaged(transactionId);
         return result;
       } catch (error) {
-        await this.rollbackTransaction(transactionId);
+        await this._rollbackTransaction(transactionId);
         throw error;
       }
     }
@@ -1218,23 +1625,48 @@ class SlimCryptDB {
   /**
    * Update data in a table with schema validation
    */
-  async updateData(tableName, filter, updateData, transactionId = null) {
+  updateData(tableName, filter, updateData, transactionId = null) {
+    if (!transactionId)
+      return this._trackMutation(() =>
+        this._updateData(tableName, filter, updateData, transactionId)
+      );
+    const transaction = this.transactions.get(transactionId);
+    if (
+      !transaction ||
+      transaction.committing ||
+      this.isClosing ||
+      this.recoveryRequired ||
+      this.isClosed
+    )
+      return Promise.reject(
+        new Error('Transaction is unavailable for staging')
+      );
+    const pending = transaction.staging.then(() =>
+      this._updateData(tableName, filter, updateData, transactionId)
+    );
+    transaction.staging = pending.catch((error) => {
+      transaction.stageFailure = error;
+    });
+    return pending;
+  }
+
+  async _updateData(tableName, filter, updateData, transactionId = null) {
     await this.ensureInitialized(); // Ensure initialization before any data operations
 
     if (!transactionId) {
-      transactionId = await this.startTransaction();
+      transactionId = await this._startTransaction('READ_COMMITTED', true);
 
       try {
-        const result = await this.updateData(
+        const result = await this._updateData(
           tableName,
           filter,
           updateData,
           transactionId
         );
-        await this.commitTransaction(transactionId);
+        await this._commitStaged(transactionId);
         return result;
       } catch (error) {
-        await this.rollbackTransaction(transactionId);
+        await this._rollbackTransaction(transactionId);
         throw error;
       }
     }
@@ -1284,18 +1716,43 @@ class SlimCryptDB {
   /**
    * Delete data from a table
    */
-  async deleteData(tableName, filter, transactionId = null) {
+  deleteData(tableName, filter, transactionId = null) {
+    if (!transactionId)
+      return this._trackMutation(() =>
+        this._deleteData(tableName, filter, transactionId)
+      );
+    const transaction = this.transactions.get(transactionId);
+    if (
+      !transaction ||
+      transaction.committing ||
+      this.isClosing ||
+      this.recoveryRequired ||
+      this.isClosed
+    )
+      return Promise.reject(
+        new Error('Transaction is unavailable for staging')
+      );
+    const pending = transaction.staging.then(() =>
+      this._deleteData(tableName, filter, transactionId)
+    );
+    transaction.staging = pending.catch((error) => {
+      transaction.stageFailure = error;
+    });
+    return pending;
+  }
+
+  async _deleteData(tableName, filter, transactionId = null) {
     await this.ensureInitialized(); // Ensure initialization before any data operations
 
     if (!transactionId) {
-      transactionId = await this.startTransaction();
+      transactionId = await this._startTransaction('READ_COMMITTED', true);
 
       try {
-        const result = await this.deleteData(tableName, filter, transactionId);
-        await this.commitTransaction(transactionId);
+        const result = await this._deleteData(tableName, filter, transactionId);
+        await this._commitStaged(transactionId);
         return result;
       } catch (error) {
-        await this.rollbackTransaction(transactionId);
+        await this._rollbackTransaction(transactionId);
         throw error;
       }
     }
@@ -1612,21 +2069,221 @@ class SlimCryptDB {
     return this._decryptData(data);
   }
 
+  async _syncDirectory(directory) {
+    const handle = await fs.open(directory, 'r');
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+
   async _atomicWrite(filename, data) {
     const temporary = `${filename}.${crypto.randomBytes(8).toString('hex')}.tmp`;
     try {
-      await fs.writeFile(temporary, data);
+      const handle = await fs.open(temporary, 'wx', 0o600);
+      try {
+        await handle.writeFile(data);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
       await fs.rename(temporary, filename);
+      await this._syncDirectory(path.dirname(filename));
+    } catch (error) {
+      this.recoveryRequired = error;
+      throw error;
     } finally {
       await fs.unlink(temporary).catch(() => {});
     }
+  }
+
+  getWALCapabilities() {
+    return { transactionImages: 2, maxImageChunkBytes: IMAGE_CHUNK_BYTES };
+  }
+
+  _beginImageValidation(operation) {
+    if (
+      operation.version !== 2 ||
+      typeof operation.id !== 'string' ||
+      !operation.id ||
+      !Array.isArray(operation.tables) ||
+      !operation.tables.length ||
+      Buffer.byteLength(JSON.stringify(operation)) > IMAGE_CHUNK_BYTES
+    )
+      throw new Error('Invalid transaction begin');
+    const names = new Set();
+    const images = [];
+    for (const table of operation.tables) {
+      if (
+        typeof table.tableName !== 'string' ||
+        !table.tableName ||
+        table.tableName === '.' ||
+        table.tableName === '..' ||
+        /[\\/\0]/.test(table.tableName) ||
+        names.has(table.tableName)
+      )
+        throw new Error('Invalid transaction table name');
+      names.add(table.tableName);
+      for (const side of ['before', 'after']) {
+        const descriptor = table[side];
+        if (
+          !descriptor ||
+          !Number.isSafeInteger(descriptor.length) ||
+          descriptor.length <= 0 ||
+          !Number.isSafeInteger(descriptor.chunks) ||
+          descriptor.chunks <= 0 ||
+          descriptor.chunks > descriptor.length ||
+          !/^[a-f0-9]{64}$/.test(descriptor.digest)
+        )
+          throw new Error('Invalid transaction image descriptor');
+        images.push({ ...descriptor, tableName: table.tableName, side });
+      }
+    }
+    return {
+      id: operation.id,
+      tables: operation.tables,
+      images,
+      position: 0,
+      index: 0,
+      length: 0,
+      chunkCount: 0,
+      imageHash: crypto.createHash('sha256'),
+      digest: crypto.createHash('sha256').update(JSON.stringify(operation)),
+      sealed: false,
+    };
+  }
+
+  _validateImageChunk(state, operation) {
+    const image = state.images[state.position];
+    if (
+      !image ||
+      operation.tableName !== image.tableName ||
+      operation.side !== image.side ||
+      operation.index !== state.index ||
+      !Number.isSafeInteger(operation.length) ||
+      operation.length <= 0 ||
+      operation.length > IMAGE_CHUNK_BYTES ||
+      typeof operation.data !== 'string' ||
+      operation.data.length > 4 * Math.ceil(IMAGE_CHUNK_BYTES / 3)
+    )
+      throw new Error('Invalid transaction image chunk');
+    const data = Buffer.from(operation.data, 'base64');
+    if (
+      data.length !== operation.length ||
+      data.toString('base64') !== operation.data
+    )
+      throw new Error('Invalid transaction image encoding');
+    state.imageHash.update(data);
+    state.length += data.length;
+    state.index++;
+    state.chunkCount++;
+    state.digest.update(JSON.stringify(operation));
+    if (state.length > image.length || state.index > image.chunks)
+      throw new Error('Invalid transaction image length');
+    if (state.index === image.chunks) {
+      if (
+        state.length !== image.length ||
+        state.imageHash.digest('hex') !== image.digest
+      )
+        throw new Error('Invalid transaction image digest');
+      state.position++;
+      state.index = 0;
+      state.length = 0;
+      state.imageHash = crypto.createHash('sha256');
+    }
+  }
+
+  async _writeTransactionImages(id, tables) {
+    const begin = {
+      type: 'transaction_begin',
+      version: 2,
+      id,
+      tables: tables.map((table) => {
+        const result = { tableName: table.tableName };
+        for (const side of ['before', 'after'])
+          result[side] = {
+            length: table[side].length,
+            chunks: Math.ceil(table[side].length / IMAGE_CHUNK_BYTES),
+            digest: crypto
+              .createHash('sha256')
+              .update(table[side])
+              .digest('hex'),
+          };
+        return result;
+      }),
+    };
+    const state = this._beginImageValidation(begin);
+    await this._writeWAL(begin);
+    for (const table of tables)
+      for (const side of ['before', 'after']) {
+        const data = table[side];
+        for (
+          let offset = 0, index = 0;
+          offset < data.length;
+          offset += IMAGE_CHUNK_BYTES, index++
+        ) {
+          const chunk = data.subarray(offset, offset + IMAGE_CHUNK_BYTES);
+          const operation = {
+            type: 'transaction_image',
+            id,
+            tableName: table.tableName,
+            side,
+            index,
+            length: chunk.length,
+            data: chunk.toString('base64'),
+          };
+          this._validateImageChunk(state, operation);
+          await this._writeWAL(operation);
+        }
+      }
+    await this._writeWAL({
+      type: 'transaction_prepare',
+      version: 2,
+      id,
+      imageCount: state.images.length,
+      chunkCount: state.chunkCount,
+      digest: state.digest.digest('hex'),
+    });
+  }
+
+  async _installStagedImages(images) {
+    for (const image of images.values()) {
+      if (image.handle) throw new Error('Incomplete staged transaction image');
+      if (
+        image.length !== image.descriptor.length ||
+        image.hash.digest('hex') !== image.descriptor.digest
+      )
+        throw new Error('Reconstructed transaction image mismatch');
+    }
+    for (const image of images.values()) {
+      await fs.rename(image.temporary, image.target);
+      await this._syncDirectory(this.databaseDir);
+    }
+  }
+
+  async _cleanupTableTemporaries() {
+    // One writer owns this directory. Only after successful authenticated recovery,
+    // metadata loading and checkpoint may remnants of an interrupted install go.
+    let removed = false;
+    for (const entry of await fs.readdir(this.databaseDir, {
+      withFileTypes: true,
+    })) {
+      if (entry.isFile() && /^.+\.db\.[a-f0-9]{16}\.tmp$/.test(entry.name)) {
+        await fs.unlink(path.join(this.databaseDir, entry.name));
+        removed = true;
+      }
+    }
+    if (removed) await this._syncDirectory(this.databaseDir);
   }
 
   async _restoreImages(tables, field) {
     for (const table of tables) {
       await this._atomicWrite(
         path.join(this.databaseDir, `${table.tableName}.db`),
-        Buffer.from(table[field], 'base64')
+        Buffer.isBuffer(table[field])
+          ? table[field]
+          : Buffer.from(table[field], 'base64')
       );
     }
   }
@@ -1669,6 +2326,10 @@ class SlimCryptDB {
 
     return new Promise((resolve, reject) => {
       const attemptLock = () => {
+        if (!this.transactions.has(transactionId)) {
+          reject(new Error('Transaction is no longer active'));
+          return;
+        }
         const currentLock = this.locks.get(tableName);
 
         if (!currentLock || currentLock === transactionId) {
@@ -1690,13 +2351,21 @@ class SlimCryptDB {
         if (!this.lockQueue.has(tableName)) {
           this.lockQueue.set(tableName, []);
         }
-        this.lockQueue.get(tableName).push({
+        const waiter = {
           transactionId,
           resolve,
           reject,
           startTime,
           timeout: lockTimeout,
-        });
+        };
+        waiter.timer = setTimeout(() => {
+          const queue = this.lockQueue.get(tableName);
+          if (!queue || !queue.includes(waiter)) return;
+          queue.splice(queue.indexOf(waiter), 1);
+          if (!queue.length) this.lockQueue.delete(tableName);
+          reject(new Error(`Lock timeout for table ${tableName}`));
+        }, lockTimeout);
+        this.lockQueue.get(tableName).push(waiter);
       };
 
       attemptLock();
@@ -1711,27 +2380,25 @@ class SlimCryptDB {
     if (currentLock === transactionId) {
       this.locks.delete(tableName);
 
-      // Process waiting queue
       const queue = this.lockQueue.get(tableName);
-      if (queue && queue.length > 0) {
-        const nextWaiter = queue.shift();
-        const now = Date.now();
-
-        if (now - nextWaiter.startTime < nextWaiter.timeout) {
-          this.locks.set(tableName, nextWaiter.transactionId);
-          const transaction = this.transactions.get(nextWaiter.transactionId);
-          if (transaction) {
-            transaction.locks.add(tableName);
-          }
-          nextWaiter.resolve();
-        } else {
-          nextWaiter.reject(new Error(`Lock timeout for table ${tableName}`));
+      while (queue && queue.length) {
+        const waiter = queue.shift();
+        clearTimeout(waiter.timer);
+        const transaction = this.transactions.get(waiter.transactionId);
+        if (!transaction || Date.now() - waiter.startTime >= waiter.timeout) {
+          waiter.reject(
+            new Error(
+              `Lock timeout or inactive transaction for table ${tableName}`
+            )
+          );
+          continue;
         }
-
-        if (queue.length === 0) {
-          this.lockQueue.delete(tableName);
-        }
+        this.locks.set(tableName, waiter.transactionId);
+        transaction.locks.add(tableName);
+        waiter.resolve();
+        break;
       }
+      if (queue && !queue.length) this.lockQueue.delete(tableName);
     }
   }
 
@@ -1860,24 +2527,43 @@ class SlimCryptDB {
   /**
    * Enhanced graceful shutdown with proper key management
    */
-  async close() {
-    if (this.isClosed) return;
+  close() {
+    if (this.isClosed) return Promise.resolve();
+    if (this.closePromise) return this.closePromise;
+    this.isClosing = true;
+    for (const [id, transaction] of this.transactions) {
+      if (transaction.automatic || transaction.committing) continue;
+      this.transactions.delete(id);
+      for (const table of transaction.locks) this._releaseLock(table, id);
+    }
+    if (this.checkpointTimer) {
+      clearInterval(this.checkpointTimer);
+      this.checkpointTimer = null;
+    }
+    this.closePromise = Promise.allSettled([...this.activeMutations])
+      .then(() => this._enqueueMutation(() => this._closeDirect(), true))
+      .catch((error) => {
+        this.closePromise = null;
+        throw error;
+      });
+    return this.closePromise;
+  }
 
+  async _closeDirect() {
+    await this._flushWAL();
+    await this._checkpointDirect();
     this.isClosed = true;
-
-    // Clear checkpoint timer
     if (this.checkpointTimer) {
       clearInterval(this.checkpointTimer);
       this.checkpointTimer = null;
     }
 
-    // Flush any remaining WAL entries
-    await this._flushWAL();
-
-    // Final checkpoint
-    await this._checkpoint();
-
     // Clear all pending operations
+    for (const queue of this.lockQueue.values())
+      for (const waiter of queue) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error('Database is closed'));
+      }
     this.lockQueue.clear();
     this.locks.clear();
     this.transactions.clear();

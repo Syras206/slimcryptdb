@@ -1,6 +1,7 @@
 const { SlimCryptDB, generateEncryptionKey } = require('./SlimCryptDB.js');
 const fs = require('fs').promises;
 const path = require('path');
+const zlib = require('zlib');
 
 /**
  * Comprehensive security test suite for SlimCryptDB
@@ -279,82 +280,25 @@ class SlimCryptDBSecurityTester {
       this.dbInstances = this.dbInstances.filter((instance) => instance !== db);
       await this.sleep(100);
 
-      // Test 1: Corrupt authentication tag in database file
-      console.log('Testing corrupted authentication tag...');
-      await this._corruptDatabaseFile(testSubDir, 'authTag');
-
-      const db2 = new SlimCryptDB(testSubDir, encryptionKey);
-      await db2.ready();
-      this.dbInstances.push(db2);
-
-      try {
-        await db2.readData('test_data', {});
-        await db2.close();
-        this.dbInstances = this.dbInstances.filter(
-          (instance) => instance !== db2
-        );
-        throw new Error(
-          'Corrupted authentication tag was accepted - authentication failure'
-        );
-      } catch (error) {
-        await db2.close();
-        this.dbInstances = this.dbInstances.filter(
-          (instance) => instance !== db2
-        );
-
-        if (
-          error.message.includes('Authentication failed') ||
-          error.message.includes('Decryption failed') ||
-          error.message.includes('authentication') ||
-          error.message.includes('Invalid encrypted data format')
-        ) {
-          console.log('✓ Corrupted authentication tag properly rejected');
-        } else {
-          throw new Error(
-            `Unexpected error with corrupted auth tag: ${error.message}`
-          );
+      for (const corruption of ['authTag', 'ciphertext']) {
+        console.log(`Testing corrupted ${corruption}...`);
+        await this._corruptDatabaseFile(testSubDir, corruption);
+        const next = new SlimCryptDB(testSubDir, encryptionKey);
+        let rejected = false;
+        try {
+          // Authentication may reject during initialization or the first read.
+          await next.ready();
+          await next.readData('test_data', {});
+        } catch (error) {
+          if (!/Authentication failed|Decryption failed/.test(error.message))
+            throw error;
+          rejected = true;
+        } finally {
+          await next.close().catch(() => {});
+          await this._restoreDatabaseFile(testSubDir);
         }
-      }
-
-      // Restore original file for next test
-      await this._restoreDatabaseFile(testSubDir);
-
-      // Test 2: Corrupt ciphertext in database file
-      console.log('Testing corrupted ciphertext...');
-      await this._corruptDatabaseFile(testSubDir, 'ciphertext');
-
-      const db3 = new SlimCryptDB(testSubDir, encryptionKey);
-      await db3.ready();
-      this.dbInstances.push(db3);
-
-      try {
-        await db3.readData('test_data', {});
-        await db3.close();
-        this.dbInstances = this.dbInstances.filter(
-          (instance) => instance !== db3
-        );
-        throw new Error(
-          'Corrupted ciphertext was accepted - authentication failure'
-        );
-      } catch (error) {
-        await db3.close();
-        this.dbInstances = this.dbInstances.filter(
-          (instance) => instance !== db3
-        );
-
-        if (
-          error.message.includes('Authentication failed') ||
-          error.message.includes('Decryption failed') ||
-          error.message.includes('authentication') ||
-          error.message.includes('not valid JSON') ||
-          error.message.includes('Invalid encrypted data format')
-        ) {
-          console.log('✓ Corrupted ciphertext properly rejected');
-        } else {
-          throw new Error(
-            `Unexpected error with corrupted ciphertext: ${error.message}`
-          );
-        }
+        if (!rejected) throw new Error(`Corrupted ${corruption} was accepted`);
+        console.log(`✓ Corrupted ${corruption} properly rejected`);
       }
 
       this.logResult(
@@ -376,32 +320,19 @@ class SlimCryptDBSecurityTester {
     const filePath = path.join(testSubDir, 'test_data.db');
 
     try {
-      let fileContent = await fs.readFile(filePath, 'utf8');
-
-      // Store original for restoration
-      this._originalFileContent = fileContent;
-
-      // Find and corrupt encrypted data patterns
-      const encryptedPattern = /[a-f0-9]{32}:[a-f0-9]{32}:[a-f0-9]+/gi;
-
-      fileContent = fileContent.replace(encryptedPattern, (match) => {
-        const parts = match.split(':');
-        if (parts.length === 3) {
-          if (corruptionType === 'authTag') {
-            // Corrupt authentication tag (middle part)
-            const corruptedTag = parts[1].substring(0, 28) + 'ffff';
-            return `${parts[0]}:${corruptedTag}:${parts[2]}`;
-          } else if (corruptionType === 'ciphertext') {
-            // Corrupt ciphertext (last part)
-            const corruptedCiphertext =
-              parts[2].substring(0, parts[2].length - 8) + 'ffffffff';
-            return `${parts[0]}:${parts[1]}:${corruptedCiphertext}`;
-          }
-        }
-        return match;
-      });
-
-      await fs.writeFile(filePath, fileContent, 'utf8');
+      const original = await fs.readFile(filePath);
+      this._originalFileContent = Buffer.from(original);
+      // Preserve the compressed format and change one authenticated byte only.
+      const parts = zlib.gunzipSync(original).toString('utf8').split(':');
+      if (parts.length !== 3)
+        throw new Error('Expected an encrypted table envelope');
+      const component = corruptionType === 'authTag' ? 1 : 2;
+      const bytes = Buffer.from(parts[component], 'hex');
+      if (!bytes.length)
+        throw new Error('Expected nonempty authenticated component');
+      bytes[0] ^= 1;
+      parts[component] = bytes.toString('hex');
+      await fs.writeFile(filePath, zlib.gzipSync(Buffer.from(parts.join(':'))));
       console.log(`✓ Applied ${corruptionType} corruption to database file`);
     } catch (error) {
       throw new Error(`Failed to corrupt database file: ${error.message}`);
@@ -411,7 +342,7 @@ class SlimCryptDBSecurityTester {
   async _restoreDatabaseFile(testSubDir) {
     if (this._originalFileContent) {
       const filePath = path.join(testSubDir, 'test_data.db');
-      await fs.writeFile(filePath, this._originalFileContent, 'utf8');
+      await fs.writeFile(filePath, this._originalFileContent);
       console.log('✓ Restored original database file');
     }
   }
