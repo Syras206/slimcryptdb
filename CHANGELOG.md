@@ -5,6 +5,19 @@ All notable changes to SlimCryptDB will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.6] - 2026-12-05
+
+### Security
+
+- Updated the development toolchain and dependency lockfile to resolve all reported
+  npm audit vulnerabilities.
+- Added secure resolutions for transitive `glob` and `minimatch` dependencies.
+
+### Changed
+
+- Migrated ESLint configuration to the flat config format required by the updated
+  ESLint release.
+
 ## [2.2.5] - 2026-12-05
 
 ### Fixed

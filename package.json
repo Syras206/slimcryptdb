@@ -1,6 +1,6 @@
 {
   "name": "slimcryptdb",
-  "version": "2.2.5",
+  "version": "2.2.6",
   "description": "A minimalist, ultra-secure embedded database for Node.js applications",
   "main": "dist/SlimCryptDB.min.js",
   "scripts": {
@@ -50,7 +50,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/Syras206/slimcryptdb.git"
+    "url": "git+https://github.com/Syras206/slimcryptdb.git"
   },
   "bugs": {
     "url": "https://github.com/Syras206/slimcryptdb/issues"

@@ -388,6 +388,13 @@ For edge deployments across multiple devices:
 
 ## 🛡️ Security Features
 
+### Dependency Security
+
+SlimCryptDB has no runtime npm dependencies; it uses Node.js built-in modules only.
+Release 2.2.6 also refreshes and audits the development toolchain, with secure
+resolutions for transitive dependencies and zero reported vulnerabilities from
+`npm audit`.
+
 ### Encryption Details
 
 - **Algorithm**: AES-256-GCM (Authenticated Encryption)
