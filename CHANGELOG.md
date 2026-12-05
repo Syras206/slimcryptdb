@@ -5,6 +5,28 @@ All notable changes to SlimCryptDB will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.5] - 2026-12-05
+
+### Fixed
+
+- Bound WAL growth by actual persisted bytes and retire complete history through a
+  durable, authenticated `wal/.checkpoint` cutoff manifest and explicit `checkpoint()`.
+- Sync temporary files and directory renames for WAL, tables, indexes, and checkpoints;
+  preserve retired-file exclusions across interrupted cleanup.
+- Serialize persistence operations, freeze staged commits, guard table deletion
+  against active transactions, and drain accepted writes before closing and wiping keys.
+- Fence uncertain storage failures; never undo a possibly durable commit. Stream
+  validation/replay and fail initialization closed on corrupt or ambiguous WAL history.
+- Repair the offline authentication test to flip authenticated bytes inside the
+  compressed envelope and accept rejection during initialization.
+
+### Compatibility
+
+- Preserve `wal/.checkpoint` with database backups. Readers without checkpoint
+  support must not open a database written by this version.
+- `maxWalSize` triggers compaction after a complete mutation and can be exceeded by
+  one mutation. `Infinity` disables automatic size or interval triggers.
+
 ## [2.2.4] - 2026-12-01
 
 ### Fixed
